@@ -59,7 +59,7 @@ jobs:
             } else if (event_name === "pull_request" && event.pull_request.labels.find((l) => l.name === "build-pr-jar")) {
               result["pr"] = event.pull_request.number;
               result["action"] = "paperclip";
-              core.notice(`This is a pull request action with a build paperclip label (${JSON.stringify(result)})`);
+              core.notice(`This is a pull request action with the build paperclip label (${JSON.stringify(result)})`);
               return result;
             }
             core.notice("This will not build a paperclip jar");
@@ -75,7 +75,7 @@ jobs:
         run: ./gradlew build --stacktrace
 
       - name: Create Paperclip Jar
-        if: fromJSON(steps.determine.outputs.result).action == 'paperclip'
+        if: fromJSON(steps.determine.outputs.result).action == 'paperclip' || (github.event_name == 'push' && github.ref_name == 'master')
         run: ./gradlew createReobfPaperclipJar --stacktrace
 
       - name: Upload Paperclip Jar
@@ -84,3 +84,62 @@ jobs:
         with:
           name: paper-${{ fromJSON(steps.determine.outputs.result).pr }}
           path: build/libs/paper-paperclip-*-reobf.jar
+
+      - name: Prepare artifact publish
+        if: github.event_name == 'push' && github.ref_name == 'master'
+        shell: bash
+        run: |
+          MC_VERSION="$(grep '^mcVersion=' gradle.properties | cut -d= -f2-)"
+          PAPER_BUILD="$GITHUB_RUN_NUMBER"
+          PAPER_JAR="$(find build/libs -maxdepth 1 -type f -name 'paper-paperclip-*-reobf.jar' | head -n 1)"
+
+          if [[ -z "$MC_VERSION" ]]; then
+            echo "Could not determine mcVersion from gradle.properties"
+            exit 1
+          fi
+
+          if [[ -z "$PAPER_JAR" ]]; then
+            echo "Could not find Paper paperclip jar"
+            exit 1
+          fi
+
+          mkdir -p publish
+          cp "$PAPER_JAR" publish/paper.jar
+
+          cat > publish/metadata.json <<EOF
+          {
+            "minecraftVersion": "$MC_VERSION",
+            "build": "$PAPER_BUILD"
+          }
+          EOF
+
+          echo "MC_VERSION=$MC_VERSION" >> "$GITHUB_ENV"
+          echo "PAPER_BUILD=$PAPER_BUILD" >> "$GITHUB_ENV"
+
+      - name: Configure artifact SSH
+        if: github.event_name == 'push' && github.ref_name == 'master'
+        shell: bash
+        env:
+          SSH_PRIVATE_KEY: ${{ secrets.ARTIFACT_SSH_KEY }}
+          SSH_HOST: ${{ secrets.ARTIFACT_SSH_HOST }}
+        run: |
+          mkdir -p ~/.ssh
+          chmod 700 ~/.ssh
+
+          printf '%s\n' "$SSH_PRIVATE_KEY" > ~/.ssh/id_ed25519
+          chmod 600 ~/.ssh/id_ed25519
+
+          ssh-keyscan -H "$SSH_HOST" >> ~/.ssh/known_hosts
+
+      - name: Publish Paper
+        if: github.event_name == 'push' && github.ref_name == 'master'
+        shell: bash
+        env:
+          SSH_HOST: ${{ secrets.ARTIFACT_SSH_HOST }}
+          SSH_USER: ${{ secrets.ARTIFACT_SSH_USER }}
+        run: |
+          BUILD_PATH="/srv/artifacts/incoming/paper/${MC_VERSION}/${PAPER_BUILD}"
+
+          ssh "$SSH_USER@$SSH_HOST" "mkdir -p '$BUILD_PATH'"
+          scp publish/paper.jar publish/metadata.json "$SSH_USER@$SSH_HOST:$BUILD_PATH/"
+          ssh "$SSH_USER@$SSH_HOST" "publish-paper '$MC_VERSION' '$PAPER_BUILD'"
